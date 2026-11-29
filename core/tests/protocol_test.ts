@@ -350,6 +350,25 @@ Deno.test("protocol - concurrent close settles if the transport close throws", a
   });
 });
 
+Deno.test("protocol - drain preserves a flush error when close also fails", async () => {
+  const transport = fakeTransport();
+  const flushError = new errors.RequestError("connection disconnected");
+  await withTransports([transport], async (protocol) => {
+    await protocol.dial(protocol.server);
+    protocol.flush = () => Promise.reject(flushError);
+    const close = transport.close;
+    transport.close = () => Promise.reject(new Error("transport close failed"));
+
+    try {
+      const err = await assertRejects(() => protocol.drain());
+      assert(err === flushError);
+      assert(protocol.isClosed());
+    } finally {
+      transport.close = close;
+    }
+  });
+});
+
 Deno.test("protocol - close gives up on a transport that doesn't drain", async () => {
   const t = fakeTransport();
   let closes = 0;
