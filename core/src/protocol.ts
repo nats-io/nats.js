@@ -1512,20 +1512,18 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
 
   async drain(): Promise<void> {
     this._draining = true;
-    const subs = this.subscriptions.all();
-    const promises: Promise<void>[] = [];
-    subs.forEach((sub: Subscription) => {
-      promises.push(sub.drain());
-    });
     try {
-      await Promise.allSettled(promises);
-    } catch {
-      // nothing we can do here
-    } finally {
+      await Promise.allSettled(
+        this.subscriptions.all().map((sub) => sub.drain()),
+      );
       this.noMorePublishing = true;
       await this.flush();
+    } catch (err) {
+      // Preserve the drain error even if closing the transport also fails.
+      await this.close().catch(() => {});
+      throw err;
     }
-    return this.close();
+    await this.close();
   }
 
   private flushPending() {

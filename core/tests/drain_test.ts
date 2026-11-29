@@ -211,6 +211,30 @@ Deno.test("drain - connection is closed after drain", async () => {
   await ns.stop();
 });
 
+Deno.test("drain - a failed flush closes a reconnecting connection", async () => {
+  await using ctx = await setup(undefined, {
+    maxReconnectAttempts: -1,
+    reconnectDelayHandler: () => 50,
+  });
+  const { ns, nc } = ctx;
+  const status = nc.status();
+  await ns.stop();
+  for await (const event of status) {
+    if (event.type === "disconnect") {
+      break;
+    }
+  }
+
+  await assertRejects(
+    () => nc.drain(),
+    errors.RequestError,
+    "connection disconnected",
+  );
+  assert(nc.isClosed());
+  await nc.closed();
+  await assertRejects(() => nc.drain(), errors.ClosedConnectionError);
+});
+
 Deno.test("drain - reject subscription drain on closed", async () => {
   const { ns, nc } = await setup();
   const sub = nc.subscribe("foo");
