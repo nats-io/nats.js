@@ -17,6 +17,8 @@ import {
   Empty,
   ensureError,
   headers,
+  InvalidArgumentError,
+  InvalidOperationError,
   nanos,
   nuid,
   parseSemVer,
@@ -64,17 +66,19 @@ import type {
 
 function validateName(context: string, name = "") {
   if (name === "") {
-    throw Error(`${context} name required`);
+    throw new InvalidArgumentError(`${context} name required`);
   }
   const m = validName(name);
   if (m.length) {
-    throw new Error(`invalid ${context} name - ${context} name ${m}`);
+    throw new InvalidArgumentError(
+      `invalid ${context} name - ${context} name ${m}`,
+    );
   }
 }
 
 function validName(name = ""): string {
   if (!name) {
-    throw Error(`name required`);
+    throw new InvalidArgumentError(`name required`);
   }
   const RE = /^[-\w]+$/g;
   const m = name.match(RE);
@@ -244,7 +248,7 @@ export class ServiceGroupImpl implements ServiceGroup {
     // so a group named after the prefix is caught too
     const prefix = this.srv.config.prefix ?? ServiceApiPrefix;
     if (subject === prefix || subject.startsWith(`${prefix}.`)) {
-      throw new Error(
+      throw new InvalidArgumentError(
         `invalid endpoint subject - ${prefix} is reserved for internal handlers`,
       );
     }
@@ -263,15 +267,19 @@ export class ServiceGroupImpl implements ServiceGroup {
 
 function validSubjectName(context: string, subj: string) {
   if (subj === "") {
-    throw new Error(`${context} cannot be empty`);
+    throw new InvalidArgumentError(`${context} cannot be empty`);
   }
   if (subj.indexOf(" ") !== -1) {
-    throw new Error(`${context} cannot contain spaces: '${subj}'`);
+    throw new InvalidArgumentError(
+      `${context} cannot contain spaces: '${subj}'`,
+    );
   }
   const tokens = subj.split(".");
   tokens.forEach((v, idx) => {
     if (v === ">" && idx !== tokens.length - 1) {
-      throw new Error(`${context} cannot have internal '>': '${subj}'`);
+      throw new InvalidArgumentError(
+        `${context} cannot have internal '>': '${subj}'`,
+      );
     }
   });
 }
@@ -279,11 +287,13 @@ function validSubjectName(context: string, subj: string) {
 // validPrefix checks a discovery prefix: one or more literal subject tokens
 function validPrefix(prefix: string) {
   if (/\s/.test(prefix)) {
-    throw new Error(`invalid prefix - prefix cannot contain whitespace`);
+    throw new InvalidArgumentError(
+      `invalid prefix - prefix cannot contain whitespace`,
+    );
   }
   for (const t of prefix.split(".")) {
     if (t === "" || t === "*" || t === ">") {
-      throw new Error(
+      throw new InvalidArgumentError(
         `invalid prefix - prefix must be literal subject tokens: '${prefix}'`,
       );
     }
@@ -292,12 +302,16 @@ function validPrefix(prefix: string) {
 
 function validInternalToken(context: string, subj: string) {
   if (subj.indexOf(" ") !== -1) {
-    throw new Error(`${context} cannot contain spaces: '${subj}'`);
+    throw new InvalidArgumentError(
+      `${context} cannot contain spaces: '${subj}'`,
+    );
   }
   const tokens = subj.split(".");
   tokens.forEach((v) => {
     if (v === ">") {
-      throw new Error(`${context} name cannot contain internal '>': '${subj}'`);
+      throw new InvalidArgumentError(
+        `${context} name cannot contain internal '>': '${subj}'`,
+      );
     }
   });
 }
@@ -740,6 +754,9 @@ export class ServiceImpl implements Service {
   _addEndpoint(
     e: NamedEndpoint,
   ): QueuedIterator<ServiceMsg> {
+    if (this._stopped) {
+      throw new InvalidOperationError("service is stopped");
+    }
     const qi = new QueuedIteratorImpl<ServiceMsg>();
     qi.profile = true;
     qi.noIterator = typeof e.handler === "function";

@@ -1908,3 +1908,65 @@ Deno.test("service - a handler returning a thenable with a failing then getter i
 
   await cleanup(ns, nc);
 });
+
+Deno.test("service - invalid definitions throw InvalidArgumentError", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  await assertRejects(
+    () => svc.add({ name: "a.b", version: "0.0.1" }),
+    errors.InvalidArgumentError,
+    "invalid name name",
+  );
+  await assertRejects(
+    () => svc.add({ name: "example", version: "0.0.1", prefix: "a.*" }),
+    errors.InvalidArgumentError,
+    "invalid prefix",
+  );
+
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  assertThrows(
+    () => srv.addEndpoint("a b", () => {}),
+    errors.InvalidArgumentError,
+    "invalid endpoint name",
+  );
+  assertThrows(
+    () => srv.addEndpoint("a", { subject: "a.>.b", handler: () => {} }),
+    errors.InvalidArgumentError,
+    "internal '>'",
+  );
+  assertThrows(
+    () => srv.addEndpoint("srv", { subject: "$SRV.x", handler: () => {} }),
+    errors.InvalidArgumentError,
+    "is reserved for internal handlers",
+  );
+  assertThrows(
+    () => srv.addGroup("a b"),
+    errors.InvalidArgumentError,
+    "cannot contain spaces",
+  );
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("service - addEndpoint on a stopped service throws", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  await srv.stop();
+  assertThrows(
+    () => srv.addEndpoint("late", () => {}),
+    errors.InvalidOperationError,
+    "service is stopped",
+  );
+  // no subscription was made: nobody answers on the subject
+  const err = await assertRejects(() => nc.request("late"));
+  assert(
+    err instanceof errors.NoRespondersError ||
+      (err as Error).cause instanceof errors.NoRespondersError,
+    `expected no responders, got ${err}`,
+  );
+
+  await cleanup(ns, nc);
+});
