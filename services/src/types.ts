@@ -49,6 +49,13 @@ export interface ServiceMsg extends Msg {
  * only recorded in the endpoint's stats (last_error), and printed with
  * `console.error` as an `errors.UnhandledCallbackError` that says which handler
  * failed, with what was thrown as its `cause`.
+ *
+ * @param err - always `null` for endpoint handlers. Errors on the endpoint's
+ * subscription, such as a permissions violation, are not passed to the
+ * handler: they stop the service, and `Service.stopped` resolves with the
+ * error. The parameter is kept for compatibility and will be removed in the
+ * next major version.
+ * @param msg - the request
  */
 export type ServiceHandler = (err: Error | null, msg: ServiceMsg) => void;
 /**
