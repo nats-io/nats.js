@@ -38,10 +38,15 @@ const service = await svc.add({
 });
 
 // add an endpoint listening on "max"
-const max = service.addEndpoint("max", (err, msg) => {
-  msg?.respond();
+const max = service.addEndpoint("max", (_err, msg) => {
+  msg.respond();
 });
 ```
+
+The first argument of a handler is always `null`. Errors on the endpoint's
+subscription, such as a permissions violation, stop the service and are reported
+by `service.stopped`, never to the handler. The argument is kept for
+compatibility.
 
 If you omit the handler, the service is actually an iterator for service
 messages. To process messages incoming to the service:
