@@ -749,11 +749,12 @@ export class ServiceImpl implements Service {
           new ServiceMsgImpl(msg, (e) => ss.stats.countError(new Error(e))),
         );
       };
-      // close the service if the iterator closes
-      qi.iterClosed.then(() => {
-        this.close().catch();
-      });
     }
+    // close the service if the iterator closes - with a handler too, so that
+    // stop() on the returned iterator is not a silent no-op
+    qi.iterClosed.then(() => {
+      this.close().catch();
+    });
     // track the iterator for stats
     const ss = this.setupHandler(e, false);
     ss.sub.closed.then((err) => {
