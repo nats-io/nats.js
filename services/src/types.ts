@@ -90,6 +90,9 @@ export interface ServiceGroup {
    * @param name
    * @param opts is either a handler or a more complex options which allows a
    *  subject, handler, and/or schema
+   * @returns an iterator of the endpoint's requests - when a handler is set,
+   *  the handler receives them instead. Either way, stopping the iterator
+   *  stops the whole service, like {@link Service.stop}.
    */
   addEndpoint(
     name: string,

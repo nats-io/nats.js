@@ -619,6 +619,36 @@ Deno.test("service - iter closed", async () => {
   await cleanup(ns, nc);
 });
 
+Deno.test("service - handler endpoint iterator stop closes service", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const service = await svc.add({
+    name: "test",
+    version: "2.0.0",
+  });
+  const a = service.addEndpoint("a", (_err, msg) => {
+    msg.respond();
+  });
+  service.addEndpoint("b", (_err, msg) => {
+    msg.respond();
+  });
+  await nc.request("a");
+
+  a.stop();
+  const err = await service.stopped;
+  assertEquals(err, null);
+  assert(service.isStopped);
+
+  // like iterator mode, the whole service is closed, not only the endpoint
+  await assertRejects(
+    () => nc.request("b", undefined, { timeout: 500 }),
+    errors.NoRespondersError,
+  );
+
+  await cleanup(ns, nc);
+});
+
 Deno.test("service - version must be semver", async () => {
   const { ns, nc } = await setup();
   const test = (v?: string): Promise<Service> => {
