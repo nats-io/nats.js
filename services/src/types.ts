@@ -31,26 +31,29 @@ export interface ServiceMsg extends Msg {
 }
 
 /**
- * Handles a request to an endpoint. The handler may be async.
+ * Handles a request to an endpoint. Like a subscription callback it is
+ * synchronous: it cannot await, and an endpoint calls it with one request at a
+ * time, as the requests arrive. To await other calls while handling a request,
+ * add the endpoint without a handler and process the requests from its
+ * iterator.
  *
- * The request is counted in the endpoint's stats when the handler returns or,
- * when it is async, when its promise settles: its processing time, and an
- * error if it threw or rejected, or else responded with an error before then.
- * Work done or replies sent elsewhere afterwards, for example by another
- * worker the request was handed to, are not counted. A promise that never
- * settles is never counted.
+ * The request is counted in the endpoint's stats when the handler returns:
+ * its processing time, and an error if it threw, or else responded with an
+ * error before returning.
  *
- * If the handler throws or its promise rejects, an error reply is sent: the
- * code and description of a {@link ServiceError}, or code 500 and
- * "internal error" for any other error. Throw a ServiceError, or use
- * respondError, for errors meant for the client.
+ * If the handler throws, an error reply is sent: the code and description of a
+ * {@link ServiceError}, or code 500 and "internal error" for any other error.
+ * Throw a ServiceError, or use respondError, for errors meant for the client.
  *
  * Any other error is a runtime error: its details are internal, so they are
  * only recorded in the endpoint's stats (last_error), and printed with
  * `console.error` as an `errors.UnhandledCallbackError` that says which handler
  * failed, with what was thrown as its `cause`.
  */
-export type ServiceHandler = (err: Error | null, msg: ServiceMsg) => void;
+export type ServiceHandler = (
+  err: Error | null,
+  msg: ServiceMsg,
+) => void | Promise<never>;
 /**
  * A service Endpoint
  */

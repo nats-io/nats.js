@@ -309,19 +309,27 @@ type NamedEndpoint = {
 type ServiceSubscription<T = unknown> =
   & NamedEndpoint
   & {
-    internal: boolean;
     sub: Subscription;
     qi?: QueuedIterator<T>;
     stats: NamedEndpointStatsImpl;
     metadata?: Record<string, string>;
   };
 
+// answers a $SRV request
+type InternalHandler = (msg: Msg) => void | Promise<void>;
+
+type InternalSubscription = {
+  sub: Subscription;
+  // settles once the subscription ended and the requests it held were answered
+  loop: Promise<void>;
+};
+
 export class ServiceImpl implements Service {
   nc: NatsConnection;
   _id: string;
   config: ServiceConfig;
   handlers: ServiceSubscription[];
-  internal: ServiceSubscription[];
+  internal: InternalSubscription[];
   _stopped: boolean;
   _done: Deferred<Error | null>;
   started: string;
@@ -382,7 +390,7 @@ export class ServiceImpl implements Service {
     // this will throw if not semver
     parseSemVer(this.config.version);
     this._id = nuid.next();
-    this.internal = [] as ServiceSubscription[];
+    this.internal = [];
     this._done = deferred();
     this._stopped = false;
     this.handlers = [];
@@ -400,11 +408,7 @@ export class ServiceImpl implements Service {
   }
 
   get subjects(): string[] {
-    return this.handlers.filter((s) => {
-      return s.internal === false;
-    }).map((s) => {
-      return s.subject;
-    });
+    return this.handlers.map((s) => s.subject);
   }
 
   get id(): string {
@@ -442,84 +446,60 @@ export class ServiceImpl implements Service {
     return h;
   }
 
-  setupHandler(
-    h: NamedEndpoint,
-    internal = false,
-  ): ServiceSubscription {
-    // internals don't use a queue
-    const queue = internal ? "" : (h.queue ?? this.config.queue ?? "");
-    const { name, subject, handler } = h as NamedEndpoint;
-    const sv = h as ServiceSubscription;
-    sv.internal = internal;
-    if (internal) {
-      this.internal.push(sv);
+  // sends the error reply for a request that failed
+  respondFailure(msg: Msg, err: Error): void {
+    try {
+      msg.respond(Empty, { headers: this.errorToHeader(err) });
+    } catch {
+      // the connection closed or is draining: no one to answer
     }
+  }
+
+  setupHandler(h: NamedEndpoint): ServiceSubscription {
+    const queue = h.queue ?? this.config.queue ?? "";
+    const { name, subject } = h;
+    const handler = h.handler!;
+    const sv = h as ServiceSubscription;
     sv.stats = new NamedEndpointStatsImpl(name, subject, queue);
     sv.queue = queue;
 
-    const callback = handler
-      ? (err: Error | null, msg: Msg) => {
-        if (err) {
-          this.close(err);
-          return;
-        }
-        const start = Date.now();
-        const smsg = new ServiceMsgImpl(msg);
-        // done counts the request once the handler returned, or settled when
-        // it is async: its latency, then one error, the one it threw or
-        // rejected with, else an error response it sent before it was done
-        const done = (failed: boolean, reason?: unknown) => {
-          sv.stats.countLatency(start);
-          if (failed) {
-            // handlers can throw or reject with anything, not only errors.
-            // a service error is the handler's answer, anything else is a
-            // failure in user code, it is printed - ours are not
-            const where = handlerName(this.name, name, subject, queue, handler);
-            if (!(reason instanceof ServiceError) && !internal) {
-              reportCallbackError(where, reason);
-            }
-            const e = ensureError(where, reason);
-            sv.stats.countError(e);
-            // data responses may precede it, but an error response is sent
-            // once: not when the handler already sent one
-            if (smsg.respondErr === undefined) {
-              try {
-                msg.respond(Empty, { headers: this.errorToHeader(e) });
-              } catch {
-                // the connection closed or is draining: no one to answer
-              }
-            }
-          } else if (smsg.respondErr !== undefined) {
-            sv.stats.countError(new Error(smsg.respondErr));
-          }
-        };
-        // inspecting what it returned is user code too
-        let thenable: boolean;
-        let r: unknown;
-        try {
-          r = handler(err, smsg);
-          thenable =
-            typeof (r as PromiseLike<void> | undefined)?.then === "function";
-        } catch (err) {
-          done(true, err);
-          return;
-        }
-        if (thenable) {
-          Promise.resolve(r as PromiseLike<void>).then(
-            () => done(false),
-            (err) => done(true, err),
-          );
-        } else {
-          done(false);
-        }
+    // handlers are synchronous: a promise one returns is not awaited. the
+    // request is counted once the handler returned: its latency, then one
+    // error, the one it threw, else an error response it sent
+    const callback = (err: Error | null, msg: Msg) => {
+      if (err) {
+        this.close(err);
+        return;
       }
-      : undefined;
+      const start = Date.now();
+      const smsg = new ServiceMsgImpl(msg);
+      try {
+        handler(null, smsg);
+      } catch (reason) {
+        sv.stats.countLatency(start);
+        // handlers can throw anything, not only errors. a service error is
+        // the handler's answer, anything else is a failure in user code, it
+        // is printed
+        const where = handlerName(this.name, name, subject, queue, handler);
+        if (!(reason instanceof ServiceError)) {
+          reportCallbackError(where, reason);
+        }
+        const e = ensureError(where, reason);
+        sv.stats.countError(e);
+        // data responses may precede it, but an error response is sent once:
+        // not when the handler already sent one
+        if (smsg.respondErr === undefined) {
+          this.respondFailure(msg, e);
+        }
+        return;
+      }
+      sv.stats.countLatency(start);
+      if (smsg.respondErr !== undefined) {
+        sv.stats.countError(new Error(smsg.respondErr));
+      }
+    };
 
-    sv.sub = this.nc.subscribe(subject, {
-      callback,
-      queue,
-    });
-
+    sv.sub = this.nc.subscribe(subject, { callback, queue });
     sv.sub.closed
       .then(() => {
         if (!this._stopped) {
@@ -586,70 +566,67 @@ export class ServiceImpl implements Service {
     };
   }
 
-  addInternalHandler(
-    verb: ServiceVerb,
-    handler: (err: Error | null, msg: Msg) => Promise<void>,
-  ) {
-    const v = `${verb}`.toUpperCase();
-    this._doAddInternalHandler(`${v}-all`, verb, handler);
-    this._doAddInternalHandler(`${v}-kind`, verb, handler, this.name);
-    this._doAddInternalHandler(
-      `${v}`,
-      verb,
-      handler,
-      this.name,
-      this.id,
-    );
+  addInternalHandler(verb: ServiceVerb, handler: InternalHandler) {
+    this._doAddInternalHandler(verb, handler);
+    this._doAddInternalHandler(verb, handler, this.name);
+    this._doAddInternalHandler(verb, handler, this.name, this.id);
   }
 
   _doAddInternalHandler(
-    name: string,
     verb: ServiceVerb,
-    handler: (err: Error | null, msg: Msg) => Promise<void>,
+    handler: InternalHandler,
     kind = "",
     id = "",
   ) {
-    const endpoint = {} as NamedEndpoint;
-    endpoint.name = name;
-    endpoint.subject = ServiceImpl.controlSubject(
+    const subject = ServiceImpl.controlSubject(
       verb,
       kind,
       id,
       this.config.prefix,
     );
-    endpoint.handler = handler;
-    this.setupHandler(endpoint, true);
+    // no callback: the subscription is an iterator, and its loop can await
+    // the handler, one request at a time. internals don't use a queue
+    const sub = this.nc.subscribe(subject);
+    this.internal.push({ sub, loop: this.serveInternal(sub, handler) });
+  }
+
+  async serveInternal(
+    sub: Subscription,
+    handler: InternalHandler,
+  ): Promise<void> {
+    try {
+      for await (const msg of sub) {
+        try {
+          await handler(msg);
+        } catch (err) {
+          this.respondFailure(
+            msg,
+            ensureError(`service "${this.name}" ${sub.getSubject()}`, err),
+          );
+        }
+      }
+      if (!this._stopped) {
+        this.close(
+          new Error(`required subscription ${sub.getSubject()} stopped`),
+        )
+          .catch();
+      }
+    } catch (err) {
+      // the subscription failed, for example on a permissions error
+      this.close(err as Error).catch();
+    }
   }
 
   start(): Promise<Service> {
-    const statsHandler = (err: Error | null, msg: Msg): Promise<void> => {
-      if (err) {
-        this.close(err);
-        return Promise.reject(err);
-      }
-      return this.stats().then((s) => {
-        msg?.respond(JSON.stringify(s));
-        return Promise.resolve();
-      });
+    const statsHandler = async (msg: Msg) => {
+      msg.respond(JSON.stringify(await this.stats()));
     };
-
-    const infoHandler = (err: Error | null, msg: Msg): Promise<void> => {
-      if (err) {
-        this.close(err);
-        return Promise.reject(err);
-      }
-      msg?.respond(JSON.stringify(this.info()));
-      return Promise.resolve();
+    const infoHandler = (msg: Msg) => {
+      msg.respond(JSON.stringify(this.info()));
     };
-
     const ping = JSON.stringify(this.ping());
-    const pingHandler = (err: Error | null, msg: Msg): Promise<void> => {
-      if (err) {
-        this.close(err).then().catch();
-        return Promise.reject(err);
-      }
+    const pingHandler = (msg: Msg) => {
       msg.respond(ping);
-      return Promise.resolve();
     };
 
     this.addInternalHandler(ServiceVerb.PING, pingHandler);
@@ -681,13 +658,14 @@ export class ServiceImpl implements Service {
     this._stopped = true;
     (this.nc as NatsConnectionImpl).removeCloseListener(this.closeListener);
 
-    let buf: Promise<void>[] = [];
-    if (!this.nc.isClosed()) {
-      buf = this.handlers.concat(this.internal).map((h) => {
-        return h.sub.drain();
-      });
-    }
-    Promise.allSettled(buf)
+    // drain each subscription; an internal one is done once its loop
+    // answered the requests it held
+    const closed = this.nc.isClosed();
+    const subs = [...this.handlers, ...this.internal].map((h) => h.sub);
+    Promise.allSettled([
+      ...subs.map((sub) => closed ? Promise.resolve() : sub.drain()),
+      ...this.internal.map((h) => h.loop),
+    ])
       .then(() => {
         this._done.resolve(err ? err : null);
       });
@@ -755,7 +733,7 @@ export class ServiceImpl implements Service {
       });
     }
     // track the iterator for stats
-    const ss = this.setupHandler(e, false);
+    const ss = this.setupHandler(e);
     ss.sub.closed.then((err) => {
       err ? this.stop(err) : qi.stop();
     });
@@ -854,8 +832,6 @@ class NamedEndpointStatsImpl implements NamedEndpointStats {
   }
 }
 
-// a handler threw or rejected with something that isn't an error - it has no
-// stack, so the message says which handler did it and what it was
 // names an endpoint's handler when it fails
 function handlerName(
   service: string,
