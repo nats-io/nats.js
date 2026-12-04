@@ -33,6 +33,11 @@ export interface ServiceMsg extends Msg {
 /**
  * Handles a request to an endpoint. The handler may be async.
  *
+ * Requests to an endpoint are processed one at a time, in the order they
+ * arrived, like with the endpoint's iterator: the next request is not handed
+ * to the handler until it returned or, when it is async, its promise settled.
+ * A promise that never settles blocks the endpoint.
+ *
  * The request is counted in the endpoint's stats when the handler returns or,
  * when it is async, when its promise settles: its processing time, and an
  * error if it threw or rejected, or else responded with an error before then.

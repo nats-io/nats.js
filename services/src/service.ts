@@ -314,6 +314,9 @@ type ServiceSubscription<T = unknown> =
     qi?: QueuedIterator<T>;
     stats: NamedEndpointStatsImpl;
     metadata?: Record<string, string>;
+    // requests to a handler endpoint are processed one at a time, in the
+    // order they arrived: each one waits for the one before it to be done
+    pending: Promise<void>;
   };
 
 export class ServiceImpl implements Service {
@@ -456,6 +459,61 @@ export class ServiceImpl implements Service {
     }
     sv.stats = new NamedEndpointStatsImpl(name, subject, queue);
     sv.queue = queue;
+    sv.pending = Promise.resolve();
+
+    // process handles one request: it resolves once the handler returned or,
+    // when it is async, once its promise settled. It never rejects.
+    const process = (handler: ServiceHandler, msg: Msg): Promise<void> => {
+      const start = Date.now();
+      const smsg = new ServiceMsgImpl(msg);
+      // done counts the request once the handler returned, or settled when
+      // it is async: its latency, then one error, the one it threw or
+      // rejected with, else an error response it sent before it was done
+      const done = (failed: boolean, reason?: unknown) => {
+        sv.stats.countLatency(start);
+        if (failed) {
+          // handlers can throw or reject with anything, not only errors.
+          // a service error is the handler's answer, anything else is a
+          // failure in user code, it is printed - ours are not
+          const where = handlerName(this.name, name, subject, queue, handler);
+          if (!(reason instanceof ServiceError) && !internal) {
+            reportCallbackError(where, reason);
+          }
+          const e = ensureError(where, reason);
+          sv.stats.countError(e);
+          // data responses may precede it, but an error response is sent
+          // once: not when the handler already sent one
+          if (smsg.respondErr === undefined) {
+            try {
+              msg.respond(Empty, { headers: this.errorToHeader(e) });
+            } catch {
+              // the connection closed or is draining: no one to answer
+            }
+          }
+        } else if (smsg.respondErr !== undefined) {
+          sv.stats.countError(new Error(smsg.respondErr));
+        }
+      };
+      // inspecting what it returned is user code too
+      let thenable: boolean;
+      let r: unknown;
+      try {
+        r = handler(null, smsg);
+        thenable =
+          typeof (r as PromiseLike<void> | undefined)?.then === "function";
+      } catch (err) {
+        done(true, err);
+        return Promise.resolve();
+      }
+      if (thenable) {
+        return Promise.resolve(r as PromiseLike<void>).then(
+          () => done(false),
+          (err) => done(true, err),
+        );
+      }
+      done(false);
+      return Promise.resolve();
+    };
 
     const callback = handler
       ? (err: Error | null, msg: Msg) => {
@@ -463,55 +521,9 @@ export class ServiceImpl implements Service {
           this.close(err);
           return;
         }
-        const start = Date.now();
-        const smsg = new ServiceMsgImpl(msg);
-        // done counts the request once the handler returned, or settled when
-        // it is async: its latency, then one error, the one it threw or
-        // rejected with, else an error response it sent before it was done
-        const done = (failed: boolean, reason?: unknown) => {
-          sv.stats.countLatency(start);
-          if (failed) {
-            // handlers can throw or reject with anything, not only errors.
-            // a service error is the handler's answer, anything else is a
-            // failure in user code, it is printed - ours are not
-            const where = handlerName(this.name, name, subject, queue, handler);
-            if (!(reason instanceof ServiceError) && !internal) {
-              reportCallbackError(where, reason);
-            }
-            const e = ensureError(where, reason);
-            sv.stats.countError(e);
-            // data responses may precede it, but an error response is sent
-            // once: not when the handler already sent one
-            if (smsg.respondErr === undefined) {
-              try {
-                msg.respond(Empty, { headers: this.errorToHeader(e) });
-              } catch {
-                // the connection closed or is draining: no one to answer
-              }
-            }
-          } else if (smsg.respondErr !== undefined) {
-            sv.stats.countError(new Error(smsg.respondErr));
-          }
-        };
-        // inspecting what it returned is user code too
-        let thenable: boolean;
-        let r: unknown;
-        try {
-          r = handler(err, smsg);
-          thenable =
-            typeof (r as PromiseLike<void> | undefined)?.then === "function";
-        } catch (err) {
-          done(true, err);
-          return;
-        }
-        if (thenable) {
-          Promise.resolve(r as PromiseLike<void>).then(
-            () => done(false),
-            (err) => done(true, err),
-          );
-        } else {
-          done(false);
-        }
+        // like the iterator, a request is processed after the previous one
+        // is done
+        sv.pending = sv.pending.then(() => process(handler, msg));
       }
       : undefined;
 
@@ -688,6 +700,12 @@ export class ServiceImpl implements Service {
       });
     }
     Promise.allSettled(buf)
+      // the drain delivered the last requests, wait until they are processed
+      .then(() =>
+        Promise.allSettled(
+          this.handlers.concat(this.internal).map((h) => h.pending),
+        )
+      )
       .then(() => {
         this._done.resolve(err ? err : null);
       });
