@@ -1908,3 +1908,99 @@ Deno.test("service - a handler returning a thenable with a failing then getter i
 
   await cleanup(ns, nc);
 });
+
+Deno.test("service - stop waits for in-flight requests", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  const started = deferred<void>();
+  let finished = false;
+  srv.addEndpoint("slow", async (_err, msg) => {
+    started.resolve();
+    await delay(250);
+    finished = true;
+    msg.respond("done");
+  });
+
+  const r = nc.request("slow", undefined, { timeout: 2000 });
+  await started;
+  await srv.stop();
+  assert(finished, "stopped resolved before the handler finished");
+  assertEquals((await r).string(), "done");
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("service - stop waits for an in-flight request that fails", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  const started = deferred<void>();
+  srv.addEndpoint("slow", async () => {
+    started.resolve();
+    await delay(250);
+    throw new ServiceError(400, "bad input");
+  });
+
+  const r = nc.request("slow", undefined, { timeout: 2000 });
+  await started;
+  await srv.stop();
+  const m = await r;
+  assertEquals(m.headers?.get(ServiceErrorCodeHeader), "400");
+  assertEquals(m.headers?.get(ServiceErrorHeader), "bad input");
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("service - an async handler processes requests one at a time", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  let active = 0;
+  let maxActive = 0;
+  const order: string[] = [];
+  srv.addEndpoint("slow", async (_err, msg) => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await delay(50);
+    order.push(msg.string());
+    active--;
+    msg.respond(msg.data);
+  });
+
+  const replies = await Promise.all(
+    ["a", "b", "c"].map((v) => nc.request("slow", v, { timeout: 2000 })),
+  );
+  assertEquals(replies.map((m) => m.string()), ["a", "b", "c"]);
+  assertEquals(order, ["a", "b", "c"]);
+  assertEquals(maxActive, 1);
+
+  await srv.stop();
+  await cleanup(ns, nc);
+});
+
+Deno.test("service - stop waits for queued requests", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  const started = deferred<void>();
+  srv.addEndpoint("slow", async (_err, msg) => {
+    started.resolve();
+    await delay(100);
+    msg.respond(msg.data);
+  });
+
+  const first = nc.request("slow", "first", { timeout: 2000 });
+  const second = nc.request("slow", "second", { timeout: 2000 });
+  await nc.flush();
+  await started;
+  await srv.stop();
+  assertEquals((await first).string(), "first");
+  assertEquals((await second).string(), "second");
+
+  await cleanup(ns, nc);
+});
