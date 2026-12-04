@@ -1151,7 +1151,9 @@ Deno.test("service - metadata is copied", async () => {
     metadata: svcMeta,
   }) as ServiceImpl;
   srv.addEndpoint("a", {
-    handler: (_err, msg) => msg.respond(),
+    handler: (_err, msg) => {
+      msg.respond();
+    },
     metadata: epMeta,
   });
 
@@ -1269,7 +1271,9 @@ Deno.test("service - reset keeps started", async () => {
 
   const svc = new Svcm(nc);
   const srv = await svc.add({ name: "example", version: "0.0.1" });
-  srv.addEndpoint("a", (_err, msg) => msg.respond());
+  srv.addEndpoint("a", (_err, msg) => {
+    msg.respond();
+  });
   await nc.request("a");
 
   const before = (await srv.stats()).started;
@@ -1471,30 +1475,6 @@ Deno.test("service - prefix replaces $SRV", async () => {
   await cleanup(ns, nc);
 });
 
-Deno.test("service - async handler is counted when it settles", async () => {
-  const { ns, nc } = await setup();
-
-  const svc = new Svcm(nc);
-  const srv = await svc.add({ name: "example", version: "0.0.1" });
-  srv.addEndpoint("slow", async (_err, msg) => {
-    await delay(100);
-    msg.respond();
-  });
-
-  await nc.request("slow");
-  await delay(10);
-
-  const ep = (await srv.stats()).endpoints![0];
-  assertEquals(ep.num_requests, 1);
-  // a lower bound only: timers may fire a little early
-  assert(
-    ep.processing_time >= 80_000_000,
-    `processing_time ${ep.processing_time}`,
-  );
-
-  await cleanup(ns, nc);
-});
-
 Deno.test("service - prefix must be literal subject tokens", async () => {
   const { ns, nc } = await setup();
 
@@ -1518,38 +1498,6 @@ Deno.test("service - prefix must be literal subject tokens", async () => {
   await cleanup(ns, nc);
 });
 
-Deno.test("service - async handler rejection is counted and answered", async () => {
-  const { ns, nc } = await setup();
-
-  const svc = new Svcm(nc);
-  const srv = await svc.add({ name: "example", version: "0.0.1" });
-  srv.addEndpoint("bad", async () => {
-    await delay(10);
-    throw new ServiceError(400, "bad input");
-  });
-  srv.addEndpoint("boom", async () => {
-    await delay(10);
-    throw new Error("boom");
-  });
-
-  const r = await nc.request("bad");
-  assertEquals(r.headers?.get(ServiceErrorCodeHeader), "400");
-  assertEquals(r.headers?.get(ServiceErrorHeader), "bad input");
-  const r2 = await nc.request("boom");
-  assertEquals(r2.headers?.get(ServiceErrorCodeHeader), "500");
-  assertEquals(r2.headers?.get(ServiceErrorHeader), "internal error");
-
-  const stats = await srv.stats();
-  const ep = (name: string) => stats.endpoints!.find((e) => e.name === name)!;
-  assertEquals(ep("bad").num_requests, 1);
-  assertEquals(ep("bad").num_errors, 1);
-  assertEquals(ep("bad").last_error, "bad input");
-  assertEquals(ep("boom").num_errors, 1);
-  assertEquals(ep("boom").last_error, "boom");
-
-  await cleanup(ns, nc);
-});
-
 Deno.test("service - handlers failing with non-errors are counted, answered and printed", async () => {
   const { ns, nc } = await setup();
   using printed = capturePrinted();
@@ -1562,24 +1510,21 @@ Deno.test("service - handlers failing with non-errors are counted, answered and 
 
   const svc = new Svcm(nc);
   const srv = await svc.add({ name: "example", version: "0.0.1" });
-  srv.addEndpoint("undefined", async () => {
-    await Promise.reject();
+  srv.addEndpoint("undefined", () => {
+    throw undefined;
   });
-  srv.addEndpoint("null", async () => {
-    await Promise.reject(null);
+  srv.addEndpoint("null", () => {
+    throw null;
   });
-  srv.addEndpoint("string", async () => {
-    await Promise.reject("bad thing");
+  srv.addEndpoint("string", () => {
+    throw "bad thing";
   });
-  srv.addEndpoint("sync", () => {
-    throw "sync bad thing";
-  });
-  srv.addEndpoint("unprintable", async () => {
-    await Promise.reject(Object.create(null));
+  srv.addEndpoint("unprintable", () => {
+    throw Object.create(null);
   });
   // a named handler is reported, no queue isn't
-  async function namedHandler(): Promise<void> {
-    await Promise.reject("named bad thing");
+  function namedHandler(): void {
+    throw "named bad thing";
   }
   srv.addEndpoint("named", { handler: namedHandler, queue: "" });
 
@@ -1594,7 +1539,6 @@ Deno.test("service - handlers failing with non-errors are counted, answered and 
     undefined: m("undefined", "undefined"),
     null: m("null", "null"),
     string: m("string", '"bad thing"'),
-    sync: m("sync", '"sync bad thing"'),
     unprintable: m("unprintable", "an unprintable value"),
     named: m("named", '"named bad thing"', "", " namedHandler"),
   };
@@ -1628,31 +1572,21 @@ Deno.test("service - handlers failing with non-errors are counted, answered and 
   await cleanup(ns, nc);
 });
 
-Deno.test("service - async handler respondError is counted", async () => {
+Deno.test("service - a handler failing after respondError counts the failure", async () => {
   const { ns, nc } = await setup();
 
   const svc = new Svcm(nc);
   const srv = await svc.add({ name: "example", version: "0.0.1" });
-  srv.addEndpoint("after", async (_err, msg) => {
-    await delay(10);
+  srv.addEndpoint("before", (_err, msg) => {
     msg.respondError(400, "bad input");
-  });
-  srv.addEndpoint("before", async (_err, msg) => {
-    msg.respondError(400, "bad input");
-    await delay(10);
     throw new Error("boom");
   });
 
-  await nc.request("after");
   await nc.request("before");
-  // the reply to "before" arrives before its handler settles
-  await delay(50);
 
   const stats = await srv.stats();
   const ep = (name: string) => stats.endpoints!.find((e) => e.name === name)!;
-  assertEquals(ep("after").num_errors, 1);
-  assertEquals(ep("after").last_error, "400:bad input");
-  // one request, one error: the rejection, which came last
+  // one request, one error: the throw, which came last
   assertEquals(ep("before").num_requests, 1);
   assertEquals(ep("before").num_errors, 1);
   assertEquals(ep("before").last_error, "boom");
@@ -1672,20 +1606,9 @@ Deno.test("service - a request gets at most one error response", async () => {
     msg.respond("b");
     throw new Error("boom");
   });
-  srv.addEndpoint("data-async", async (_err, msg) => {
-    msg.respond("a");
-    msg.respond("b");
-    await delay(10);
-    throw new Error("boom");
-  });
   // an error response then a throw: no second error response
   srv.addEndpoint("error-sync", (_err, msg) => {
     msg.respondError(400, "bad input");
-    throw new Error("boom");
-  });
-  srv.addEndpoint("error-async", async (_err, msg) => {
-    msg.respondError(400, "bad input");
-    await delay(10);
     throw new Error("boom");
   });
   // respondError twice: the second is refused
@@ -1704,64 +1627,24 @@ Deno.test("service - a request gets at most one error response", async () => {
   };
   const errorOf = (m: Msg) => m.headers?.get(ServiceErrorHeader) || "";
 
-  for (const subj of ["data-sync", "data-async"]) {
-    const r = await replies(subj);
-    assertEquals(r.map((m) => m.string()), ["a", "b", ""], subj);
-    assertEquals(r.map(errorOf), ["", "", "internal error"], subj);
-  }
-  for (const subj of ["error-sync", "error-async"]) {
-    const r = await replies(subj);
-    assertEquals(r.map(errorOf), ["bad input"], subj);
-  }
-  const r = await replies("twice");
+  let r = await replies("data-sync");
+  assertEquals(r.map((m) => m.string()), ["a", "b", ""]);
+  assertEquals(r.map(errorOf), ["", "", "internal error"]);
+  r = await replies("error-sync");
+  assertEquals(r.map(errorOf), ["bad input"]);
+  r = await replies("twice");
   assertEquals(r.map(errorOf), ["first"]);
   assertEquals(second, [false]);
 
   const stats = await srv.stats();
   const ep = (name: string) => stats.endpoints!.find((e) => e.name === name)!;
-  for (const name of ["data-sync", "data-async", "error-sync", "error-async"]) {
+  for (const name of ["data-sync", "error-sync"]) {
     assertEquals(ep(name).num_requests, 1, name);
     assertEquals(ep(name).num_errors, 1, name);
     assertEquals(ep(name).last_error, "boom", name);
   }
   assertEquals(ep("twice").num_errors, 1);
   assertEquals(ep("twice").last_error, "400:first");
-
-  await cleanup(ns, nc);
-});
-
-Deno.test("service - async handler that never replies is counted", async () => {
-  const { ns, nc } = await setup();
-
-  const svc = new Svcm(nc);
-  const srv = await svc.add({ name: "example", version: "0.0.1" });
-  const stored = deferred<void>();
-  const failed = deferred<void>();
-  srv.addEndpoint("ingest", async () => {
-    // stands in for storing the data, with no reply
-    await delay(50);
-    stored.resolve();
-  });
-  srv.addEndpoint("fail", async () => {
-    await delay(10);
-    failed.resolve();
-    throw new Error("disk full");
-  });
-
-  nc.publish("ingest");
-  nc.publish("fail");
-  await stored;
-  await failed;
-  await delay(10);
-
-  const stats = await srv.stats();
-  const ep = (name: string) => stats.endpoints!.find((e) => e.name === name)!;
-  assertEquals(ep("ingest").num_requests, 1);
-  assertEquals(ep("ingest").num_errors, 0);
-  assert(ep("ingest").processing_time >= 40_000_000);
-  assertEquals(ep("fail").num_requests, 1);
-  assertEquals(ep("fail").num_errors, 1);
-  assertEquals(ep("fail").last_error, "disk full");
 
   await cleanup(ns, nc);
 });
@@ -1774,44 +1657,19 @@ Deno.test("service - multi-line error descriptions are sent on one line", async 
   srv.addEndpoint("sync", () => {
     throw new ServiceError(400, "line one\nline two");
   });
-  srv.addEndpoint("async", async () => {
-    await delay(10);
+  srv.addEndpoint("crlf", () => {
     throw new ServiceError(400, "line one\r\nline two");
   });
   srv.addEndpoint("respond", (_err, msg) => {
     msg.respondError(400, "line one\nline two");
   });
 
-  for (const subj of ["sync", "async", "respond"]) {
+  for (const subj of ["sync", "crlf", "respond"]) {
     const r = await nc.request(subj);
     assertEquals(r.headers?.get(ServiceErrorHeader), "line one line two");
   }
 
   await cleanup(ns, nc);
-});
-
-Deno.test("service - async rejection after the connection closed does not throw", async () => {
-  const { ns, nc } = await setup();
-
-  const svc = new Svcm(nc);
-  const started = deferred<void>();
-  const gate = deferred<void>();
-  const srv = await svc.add({ name: "late", version: "0.0.1" });
-  srv.addEndpoint("late", async () => {
-    started.resolve();
-    await gate;
-    throw new Error("boom");
-  });
-
-  nc.publish("late", undefined, { reply: createInbox() });
-  await started;
-  await nc.close();
-  // the error reply now fails to publish; an unhandled rejection would fail
-  // the test
-  gate.resolve();
-  await delay(50);
-
-  await ns.stop();
 });
 
 Deno.test("service - runtime errors are printed, service errors are not", async () => {
@@ -1882,29 +1740,84 @@ Deno.test("service - a failing stats handler fails the stats and is printed", as
   await cleanup(ns, nc);
 });
 
-Deno.test("service - a handler returning a thenable with a failing then getter is answered", async () => {
+Deno.test("service - handlers are synchronous", async () => {
   const { ns, nc } = await setup();
-  using printed = capturePrinted();
 
   const svc = new Svcm(nc);
   const srv = await svc.add({ name: "example", version: "0.0.1" });
-  srv.addEndpoint("bad", () => {
-    return {
-      get then() {
-        throw new Error("no then");
-      },
-    } as unknown as void;
+  srv.addEndpoint(
+    "a",
+    // @ts-expect-error: like a subscription callback, a handler cannot await
+    async (_err, msg) => {
+      await delay(1);
+      msg.respond();
+    },
+  );
+  // a sync handler is fine
+  srv.addEndpoint("b", {
+    handler: (_err, msg) => {
+      msg.respond();
+    },
+  });
+  await nc.request("b");
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("service - an endpoint without a handler can await", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const srv = await svc.add({ name: "example", version: "0.0.1" });
+  const iter = srv.addEndpoint("slow");
+  let running = 0;
+  let most = 0;
+  (async () => {
+    for await (const m of iter) {
+      running++;
+      most = Math.max(most, running);
+      await delay(20);
+      running--;
+      m.respond(m.data);
+    }
+  })().then();
+
+  const replies = await Promise.all(
+    ["a", "b", "c"].map((v) => nc.request("slow", v, { timeout: 2000 })),
+  );
+  assertEquals(replies.map((m) => m.string()), ["a", "b", "c"]);
+  assertEquals(most, 1);
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("service - stop answers a stats request in progress", async () => {
+  const { ns, nc } = await setup();
+
+  const svc = new Svcm(nc);
+  const started = deferred<void>();
+  let finished = false;
+  const srv = await svc.add({
+    name: "example",
+    version: "0.0.1",
+    statsHandler: async () => {
+      started.resolve();
+      await delay(100);
+      finished = true;
+      return { ok: true };
+    },
+  });
+  srv.addEndpoint("a", (_err, msg) => {
+    msg.respond();
   });
 
-  const r = await nc.request("bad");
-  assertEquals(r.headers?.get(ServiceErrorCodeHeader), "500");
-  printed.restore();
-  assertEquals(printed.errors.map((e) => e.message), [
-    'service "example" endpoint "bad" (bad, queue "q") handler threw Error: no then',
-  ]);
-  const stats = await srv.stats();
-  assertEquals(stats.endpoints![0].num_errors, 1);
-  assertEquals(stats.endpoints![0].last_error, "no then");
+  const r = nc.request("$SRV.STATS.example", undefined, { timeout: 2000 });
+  await started;
+  await srv.stop();
+  // stopped resolved only once the stats were built and sent
+  assert(finished);
+  const stats = (await r).json<ServiceStats>();
+  assertEquals(stats.endpoints?.[0].data, { ok: true });
 
   await cleanup(ns, nc);
 });
