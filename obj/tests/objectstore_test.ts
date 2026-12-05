@@ -2068,3 +2068,159 @@ Deno.test("os - mtime and revision are not stored, mtime is the zero time like g
 
   await cleanup(ns, nc);
 });
+
+function wrapNcRequest(
+  nc: NatsConnection,
+  intercept: (
+    subj: string,
+    forward: () => ReturnType<NatsConnection["request"]>,
+  ) => ReturnType<NatsConnection["request"]>,
+): NatsConnection {
+  return new Proxy(nc, {
+    get(target, prop) {
+      if (prop === "request") {
+        return (
+          subj: string,
+          data?: Parameters<NatsConnection["request"]>[1],
+          opts?: Parameters<NatsConnection["request"]>[2],
+        ) => intercept(subj, () => target.request(subj, data, opts));
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+}
+
+Deno.test("os - put recovers when meta PubAck times out after being stored", async () => {
+  const { ns, nc } = await setup(jetstreamServerConf({
+    jetstream: {
+      max_file_store: 10 * 1024 * 1024,
+      max_mem_store: 10 * 1024 * 1024,
+    },
+  }));
+  if (await notCompatible(ns, nc, "2.6.3")) {
+    return;
+  }
+
+  const lossy = wrapNcRequest(nc, async (subj, forward) => {
+    const r = await forward();
+    if (subj.startsWith("$O.repro.M.")) {
+      throw new errors.TimeoutError();
+    }
+    return r;
+  });
+
+  const os = await new Objm(lossy).create("repro");
+  const osClean = await new Objm(nc).open("repro");
+
+  // 1. Initial put where meta is stored on server but PubAck times out
+  const v1 = makeData(300 * 1024);
+  const oi1 = await os.putBlob({ name: "a" }, v1);
+  assertEquals(oi1.size, v1.length);
+  assert(oi1.chunks > 1);
+  assert(oi1.revision > 0);
+  const read1 = await osClean.getBlob("a");
+  assertExists(read1);
+  assert(equals(read1, v1));
+
+  // 2. Overwrite where new meta rolls up previous meta and PubAck times out:
+  // new object must be readable and previous version's chunks must be purged.
+  const v2 = makeData(300 * 1024);
+  const oi2 = await os.putBlob({ name: "a" }, v2);
+  assertEquals(oi2.size, v2.length);
+  const read2 = await osClean.getBlob("a");
+  assertExists(read2);
+  assert(equals(read2, v2));
+  const status = await osClean.status();
+  assertEquals(status.streamInfo.state.messages, oi2.chunks + 1);
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("os - put purges orphan chunks when meta never reaches server", async () => {
+  const { ns, nc } = await setup(jetstreamServerConf({
+    jetstream: {
+      max_file_store: 10 * 1024 * 1024,
+      max_mem_store: 10 * 1024 * 1024,
+    },
+  }));
+  if (await notCompatible(ns, nc, "2.6.3")) {
+    return;
+  }
+
+  const dropBeforeSend = wrapNcRequest(nc, (subj, forward) => {
+    if (subj.startsWith("$O.drop.M.")) {
+      return Promise.reject(new errors.TimeoutError());
+    }
+    return forward();
+  });
+
+  const osClean = await new Objm(nc).create("drop");
+  const osDrop = await new Objm(dropBeforeSend).open("drop");
+
+  // Failed create leaves no object and no orphan chunks
+  await assertRejects(
+    () => osDrop.putBlob({ name: "a" }, makeData(300 * 1024)),
+    errors.TimeoutError,
+  );
+  assertEquals(await osClean.info("a"), null);
+  assertEquals((await osClean.status()).streamInfo.state.messages, 0);
+
+  // Failed overwrite leaves the previous version intact and purges failed chunks
+  const v1 = makeData(200 * 1024);
+  const oi1 = await osClean.putBlob({ name: "a" }, v1);
+  await assertRejects(
+    () => osDrop.putBlob({ name: "a" }, makeData(300 * 1024)),
+    errors.TimeoutError,
+  );
+  const read1 = await osClean.getBlob("a");
+  assertExists(read1);
+  assert(equals(read1, v1));
+  assertEquals(
+    (await osClean.status()).streamInfo.state.messages,
+    oi1.chunks + 1,
+  );
+
+  await cleanup(ns, nc);
+});
+
+Deno.test("os - put keeps chunks if stored meta cannot be probed after meta timeout", async () => {
+  const { ns, nc } = await setup(jetstreamServerConf({
+    jetstream: {
+      max_file_store: 10 * 1024 * 1024,
+      max_mem_store: 10 * 1024 * 1024,
+    },
+  }));
+  if (await notCompatible(ns, nc, "2.6.3")) {
+    return;
+  }
+
+  let failMsgGet = false;
+  const severed = wrapNcRequest(nc, async (subj, forward) => {
+    if (failMsgGet && subj.includes(".STREAM.MSG.GET.")) {
+      throw new errors.TimeoutError();
+    }
+    const r = await forward();
+    if (subj.startsWith("$O.severed.M.")) {
+      failMsgGet = true;
+      throw new errors.TimeoutError();
+    }
+    return r;
+  });
+
+  const osSevered = await new Objm(severed).create("severed");
+  const osClean = await new Objm(nc).open("severed");
+
+  const data = makeData(300 * 1024);
+  await assertRejects(
+    () => osSevered.putBlob({ name: "a" }, data),
+    errors.TimeoutError,
+  );
+
+  // Meta landed before the connection died, and chunks were not blindly purged
+  const read = await osClean.getBlob("a");
+  assertExists(read);
+  assert(equals(read, data));
+
+  await cleanup(ns, nc);
+});
