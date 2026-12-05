@@ -526,6 +526,7 @@ export class ObjectStoreImpl implements ObjectStore {
     };
 
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let metaSent = false;
     try {
       reader = rs ? rs.getReader() : null;
       const sha = await createSha256();
@@ -561,6 +562,7 @@ export class ObjectStoreImpl implements ObjectStore {
           }
           h.set(JsHeaders.RollupHdr, JsHeaders.RollupValueSubject);
 
+          metaSent = true;
           // cast: closure-captured `let` defeats TS narrowing.
           const ack = fi
             ? await (fi as FastIngest).last(metaSubj, storedMeta(info), {
@@ -569,6 +571,7 @@ export class ObjectStoreImpl implements ObjectStore {
             })
             : await this.js.publish(metaSubj, storedMeta(info), {
               headers: h,
+              msgID: id,
               timeout,
             });
           info.revision = ack.seq;
@@ -607,6 +610,34 @@ export class ObjectStoreImpl implements ObjectStore {
         try {
           await (fi as FastIngest).end();
         } catch (_e) { /* ignore */ }
+      }
+      if (metaSent && !(err instanceof JetStreamApiError)) {
+        // A timeout or transport error on the final meta publish is ambiguous:
+        // the server may have stored the meta (rolling up any previous version)
+        // while only the PubAck was lost. Check the stored meta before purging
+        // chunks so we never leave a live meta pointing at purged chunks.
+        let stored: ServerObjectInfo | null;
+        try {
+          stored = await this.rawInfo(n);
+        } catch (_probeErr) {
+          d.reject(err);
+          return d;
+        }
+        if (stored && stored.nuid === id) {
+          info.revision = stored.revision;
+          info.mtime = stored.mtime;
+          if (old && old.nuid !== id) {
+            try {
+              await this.jsm.streams.purge(this.stream, {
+                filter: `$O.${this.name}.C.${old.nuid}`,
+              });
+            } catch (_err) {
+              // update succeeded, but cleanup of old chunks failed.
+            }
+          }
+          d.resolve(new ObjectInfoImpl(info));
+          return d;
+        }
       }
       // cleanup: purge any chunks that landed before the failure, otherwise
       // we leak orphan chunks under chunkSubj
