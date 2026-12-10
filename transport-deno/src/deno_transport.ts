@@ -75,15 +75,15 @@ export class DenoTransport implements Transport {
     const handshakeFirst = tls?.handshakeFirst === true;
 
     try {
+      this.conn = await Deno.connect(hp);
+      // Don't hold a small write behind the delayed ACK for a previous one.
+      this.conn.setNoDelay(true);
       if (handshakeFirst === true) {
-        // dial, then start tls before reading anything, so the name
+        // start tls before reading anything, so the name
         // verified is the inherited tls name or the host, not the address
-        this.conn = await Deno.connect(hp);
         await this.startTLS(
           stripTrailingDot(hp.tlsName ? hp.tlsName : hp.hostname),
         );
-      } else {
-        this.conn = await Deno.connect(hp);
       }
       if (this.done) {
         this.conn.close();
