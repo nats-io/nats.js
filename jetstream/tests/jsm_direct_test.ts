@@ -42,7 +42,6 @@ import {
   setup,
 } from "nst";
 
-import { JetStreamStatusError } from "../src/jserrors.ts";
 
 import type { JetStreamManagerImpl } from "../src/jsclient.ts";
 import type { DirectBatchOptions, DirectLastFor } from "../src/jsapi_types.ts";
@@ -263,12 +262,12 @@ Deno.test("direct - callback", async (t) => {
       seq: 1,
       callback: (done, _) => {
         assertExists(done);
-        assertIsError(done.err, JetStreamStatusError, "message not found");
+        assertEquals(done.err, undefined);
       },
     }) as QueuedIteratorImpl<StoredMsg>;
 
     const err = await iter.iterClosed;
-    assertIsError(err, JetStreamStatusError, "message not found");
+    assertEquals(err, undefined);
   });
 
   await t.step("6 messages", async () => {

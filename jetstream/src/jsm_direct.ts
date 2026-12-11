@@ -116,7 +116,7 @@ export class DirectStreamAPIImpl extends BaseApiClientImpl
     stream: string,
     opts: DirectBatchOptions,
   ): Promise<QueuedIterator<StoredMsg>> {
-    return this.get(stream, { ...opts, batch: opts.batch || 1024 });
+    return this.get(stream, { ...opts, batch: opts.batch || 1024 }, true);
   }
 
   getLastMessagesFor(
@@ -129,6 +129,7 @@ export class DirectStreamAPIImpl extends BaseApiClientImpl
   get(
     stream: string,
     opts: DirectBatchOptions | DirectLastFor,
+    notFoundIsEmpty = false,
   ): Promise<QueuedIterator<StoredMsg>> {
     // the timeout and callback are for the client, not part of the request
     const { timeout, callback: cb, ...req } = opts;
@@ -181,13 +182,18 @@ export class DirectStreamAPIImpl extends BaseApiClientImpl
     const push = callback ? pushCb : pushIter;
 
     // the batch is complete when the server says so - end of batch, no
-    // results, or a single reply when no batch was requested
+    // results, or a single reply when no batch was requested. a batch get
+    // with nothing at or after the start is answered with "message not
+    // found" instead of "no results"
     let complete = false;
     let batchSupported = false;
     const strategy: SentinelFn = (msg) => {
       const status = JetStreamStatus.maybeParseStatus(msg);
       if (status) {
-        if (status.isEndOfBatch() || status.isNoResults()) {
+        if (
+          status.isEndOfBatch() || status.isNoResults() ||
+          (notFoundIsEmpty && status.isMessageNotFound())
+        ) {
           complete = true;
           return false;
         }
