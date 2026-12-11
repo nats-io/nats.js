@@ -1365,7 +1365,8 @@ export type DirectStreamAPI = {
   /**
    * Retrieves a batch of messages with an optional filter starting at a specific
    * sequence or start time. Note that only a single subject filter is supported.
-   * As with {@link getMessage}, if direct get can't answer, the iterator stops
+   * If no message matches, the iterator ends without messages. As with
+   * {@link getMessage}, if direct get can't answer, the iterator stops
    * with a `NoRespondersError`.
    *
    * This API is Non-Stable and subject to change.
