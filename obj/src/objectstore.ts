@@ -139,7 +139,7 @@ export class Objm {
       // if they also pass check:false, we intentionally skip probing stream config
       // and let capability mismatches fail later
       const o = check as Record<string, unknown>;
-      doInfo = o.check === true;
+      doInfo = check.check ?? true;
       allowBatched = o.allowBatched === true;
     }
     const apiLvl = this.js.nc.info?.api_lvl ?? 0;
