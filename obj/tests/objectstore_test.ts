@@ -1396,13 +1396,13 @@ Deno.test("os - objm open", async () => {
   const { ns, nc } = await setup(jetstreamServerConf({}));
 
   const objm = new Objm(nc);
-  await assertRejects(
-    () => {
-      return objm.open("hello");
-    },
-    Error,
-    "object store not found",
-  );
+  for (const check of [undefined, {}, { check: true }]) {
+    await assertRejects(
+      () => objm.open("hello", check),
+      Error,
+      "object store not found",
+    );
+  }
 
   let obj = await objm.open("hello", false);
 
@@ -1560,16 +1560,14 @@ Deno.test("objectstore - fastIngest on existing non-FI bucket rejects", async ()
     "existing bucket does not support batched publishes",
   );
 
-  // open with fastIngest + check=true also rejects
-  await assertRejects(
-    () =>
-      objm.open(
-        "bucket",
-        { check: true, allowBatched: true } as { check: boolean },
-      ),
-    Error,
-    "existing bucket does not support batched publishes",
-  );
+  for (const check of [undefined, true]) {
+    const options = { allowBatched: true, check };
+    await assertRejects(
+      () => objm.open("bucket", options),
+      Error,
+      "existing bucket does not support batched publishes",
+    );
+  }
 
   await cleanup(ns, nc);
 });
