@@ -226,7 +226,9 @@ export class DenoTransport implements Transport {
         break;
       }
     }
-    this._closed(reason).then().catch();
+    if (!this.done) {
+      this._closed(reason).then().catch();
+    }
   }
 
   maybeWriteFrame(): void {
