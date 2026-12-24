@@ -542,6 +542,89 @@ Deno.test("reconnect - close flushes pending data", async () => {
   assertEquals(received, N);
 });
 
+Deno.test("reconnect - close flushes pending data when read completes", async () => {
+  const ns = await NatsServer.start();
+  const sub = await connect({ port: ns.port });
+  const N = 129;
+  let received = 0;
+  const all = deferred<void>();
+  sub.subscribe("x", {
+    callback: () => {
+      if (++received === N) {
+        all.resolve();
+      }
+    },
+  });
+  await sub.flush();
+
+  const pub = await connect({ port: ns.port });
+  // trigger an inbound read while close() is flushing pending writes
+  pub.subscribe("wake", { callback: () => {} });
+  await pub.flush();
+  pub.publish("wake", "read");
+
+  const payload = new Uint8Array(512 * 1024);
+  for (let i = 0; i < N - 1; i++) {
+    pub.publish("x", payload);
+  }
+  pub.publish("x");
+  await pub.close();
+
+  try {
+    await deadline(all, 10_000);
+  } finally {
+    await sub.close();
+    await ns.stop();
+  }
+  assertEquals(received, N);
+});
+
+Deno.test("reconnect - close times out when server stops reading", async () => {
+  // completes the handshake, then stops reading so close() must time out
+  const listener = Deno.listen({ port: 0, transport: "tcp" });
+  const { port } = listener.addr as Deno.NetAddr;
+  const connections: Deno.Conn[] = [];
+  const TE = new TextEncoder();
+  const serving = (async () => {
+    for await (const conn of listener) {
+      connections.push(conn);
+      await conn.write(TE.encode(
+        `INFO {"server_id":"stall","version":"2.12.0","proto":1,"max_payload":1048576}\r\n`,
+      ));
+      const buf = new Uint8Array(1024);
+      let lines = "";
+      while (!lines.includes("PING\r\n")) {
+        const n = await conn.read(buf);
+        if (n === null) {
+          return;
+        }
+        lines += new TextDecoder().decode(buf.subarray(0, n));
+      }
+      await conn.write(TE.encode("PONG\r\n"));
+    }
+  })().catch(() => {});
+
+  const nc = await connect({ port });
+  const payload = new Uint8Array(512 * 1024);
+  for (let i = 0; i < 64; i++) {
+    nc.publish("x", payload);
+  }
+
+  try {
+    await deadline(nc.close(), 10_000);
+  } finally {
+    listener.close();
+    connections.forEach((c) => {
+      try {
+        c.close();
+      } catch (_) {
+        // already closed
+      }
+    });
+    await serving;
+  }
+});
+
 Deno.test("reconnect - stale connection to a server that stopped reading", async () => {
   // completes the handshake, then never reads or answers pings
   const listener = Deno.listen({ port: 0, transport: "tcp" });
