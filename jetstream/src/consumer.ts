@@ -148,6 +148,8 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
   inboxPrefix: string;
   inbox!: string;
   cancelables: Delay[];
+  noRespondersRetry: Delay | null = null;
+  noRespondersRetries = 0;
   inReset: boolean;
   closeListener: ConnectionClosedListener;
   isPinned: boolean;
@@ -264,6 +266,8 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
 
           const hb = status.parseHeartbeat();
           if (hb) {
+            this.cancelNoRespondersRetry();
+            this.noRespondersRetries = 0;
             this.notify(hb);
             if (
               this.consumer.ordered &&
@@ -341,6 +345,11 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
                 this.stop(status.toError());
                 return;
               }
+              // nothing answered the pull: ask again after a short backoff
+              // instead of waiting for missed heartbeats
+              if (!this.consumer.ordered) {
+                this.scheduleNoRespondersRetry();
+              }
               break;
             default:
               this.notify(
@@ -377,6 +386,8 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
           // yield the message
           this._push(m);
           this.received++;
+          this.cancelNoRespondersRetry();
+          this.noRespondersRetries = 0;
           if (this.pending.msgs) {
             this.pending.msgs--;
           }
@@ -457,6 +468,7 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
             // don't spam hb errors if we are disconnected
             // @ts-ignore: optional chaining
             this.monitor?.cancel();
+            this.cancelNoRespondersRetry();
             break;
           case "reconnect":
             // do some sanity checks and reset
@@ -736,6 +748,32 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
     this.queuedPull = null;
   }
 
+  cancelNoRespondersRetry() {
+    this.noRespondersRetry?.cancel();
+    this.noRespondersRetry = null;
+  }
+
+  scheduleNoRespondersRetry() {
+    if (this.noRespondersRetry) {
+      return;
+    }
+    const bo = backoff([100, 250, 500, 1000, 2000]);
+    const d = delay(bo.backoff(this.noRespondersRetries++));
+    this.noRespondersRetry = d;
+    d.then(() => {
+      // canceling resolves too, and a stopped iterator has dropped the timer
+      if (this.noRespondersRetry !== d) {
+        return;
+      }
+      this.noRespondersRetry = null;
+      if (!this.done) {
+        this.resetPending()
+          .catch(() => {
+          });
+      }
+    });
+  }
+
   // the pulls asked for are gone: ask again
   repull() {
     this.clearPending();
@@ -827,6 +865,7 @@ export class PullConsumerMessagesImpl extends QueuedIteratorImpl<JsMsg>
   clearTimers() {
     this.monitor?.cancel();
     this.monitor = null;
+    this.cancelNoRespondersRetry();
   }
 
   override stop(err?: Error) {
