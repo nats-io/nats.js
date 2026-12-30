@@ -15,6 +15,7 @@
 import {
   deadline,
   defaultOptions,
+  Feature,
   deferred,
   getTransportFactory,
   ProtocolHandler,
@@ -70,11 +71,6 @@ const badInfos: { name: string; info: string; mentions: string }[] = [
     name: "connect_urls not an array",
     info: JSON.stringify({ ...goodInfo, connect_urls: "host:4222" }),
     mentions: 'connect_urls is not an array: "host:4222"',
-  },
-  {
-    name: "bad version",
-    info: JSON.stringify({ ...goodInfo, version: "garbage" }),
-    mentions: "'garbage' is not a semver value",
   },
 ];
 
@@ -350,23 +346,47 @@ Deno.test("bad info - a retried connect doesn't keep the error", async () => {
   }, { waitOnFirstConnect: true });
 });
 
-Deno.test("bad info - a bad version doesn't apply the info's connect_urls", async () => {
-  const t = fakeTransport(info({
-    ...goodInfo,
-    version: "garbage",
-    connect_urls: ["127.0.0.2:4222"],
-  }));
-  await withTransports([t], async (p) => {
-    const before = p.servers.getServers().map((s) => s.listen);
-    await assertRejects(
-      () => deadline(p.dial(p.server), 1000),
-      errors.ProtocolError,
-      "'garbage' is not a semver value",
-    );
-    assertEquals(p.servers.getServers().map((s) => s.listen), before);
-    assertEquals(p.info, undefined);
-  });
-});
+// a missing or invalid version is unknown, not a bad info: the
+// connection succeeds, connect_urls apply, and features are not
+// gated on a version the server never sent
+for (
+  const version of [undefined, "", "garbage", 7] as const
+) {
+  Deno.test(
+    `bad info - version ${JSON.stringify(version)} connects as unknown`,
+    async () => {
+      const first = te.encode(
+        `${
+          new TextDecoder().decode(info({
+            ...goodInfo,
+            version,
+            connect_urls: ["127.0.0.2:4222"],
+          }))
+        }PONG\r\n`,
+      );
+      const t = fakeTransport(first);
+      await withTransports([t], async (p, statuses) => {
+        await deadline(p.dial(p.server), 1000);
+        assert(p.connected);
+        assertEquals(
+          p.info?.version,
+          typeof version === "string" ? version : "",
+        );
+        assert(
+          p.servers.getServers().some((s) => s.listen === "127.0.0.2:4222"),
+        );
+        assert(p.features.supports(Feature.JS_KV));
+        assert(p.features.require("2.6.2"));
+        assertFalse(statuses.some((s) => s.type === "error"));
+        // a later info without a version does not drop the connection
+        t.feed(info({ ...goodInfo, version: undefined }));
+        await new Promise((r) => setTimeout(r, 50));
+        assert(p.connected);
+        assertFalse(statuses.some((s) => s.type === "error"));
+      });
+    },
+  );
+}
 
 Deno.test("bad info - parseInfo checks the whole info", () => {
   const good = info({ ...goodInfo, connect_urls: ["127.0.0.2:4222"] });
@@ -381,6 +401,15 @@ Deno.test("bad info - parseInfo checks the whole info", () => {
       Error,
     );
   }
+  // missing or invalid versions parse as unknown
+  const noVersion = { ...goodInfo } as Record<string, unknown>;
+  delete noVersion.version;
+  assertEquals(parseInfo(frame(info(noVersion)), false).version, "");
+  assertEquals(
+    parseInfo(frame(info({ ...goodInfo, version: "garbage" })), false)
+      .version,
+    "garbage",
+  );
 });
 
 Deno.test("bad info - parseInfo with ignoreClusterUpdates drops connect_urls", () => {

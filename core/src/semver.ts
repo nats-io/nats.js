@@ -27,6 +27,19 @@ export function parseSemVer(
   }
   throw new Error(`'${s}' is not a semver value`);
 }
+// a missing or unparsable server version is unknown, not an error:
+// ADR-44 does not let a client refuse a feature because of the version
+// in INFO, so an unknown version must not gate features either
+export function tryParseSemVer(s: unknown): SemVer | null {
+  if (typeof s !== "string") {
+    return null;
+  }
+  try {
+    return parseSemVer(s);
+  } catch {
+    return null;
+  }
+}
 export function compare(a: SemVer, b: SemVer): number {
   if (a.major < b.major) return -1;
   if (a.major > b.major) return 1;
@@ -65,10 +78,11 @@ type FeatureVersion = {
 };
 
 export class Features {
-  server!: SemVer;
+  // null when the server version is unknown
+  server!: SemVer | null;
   features: Map<string, FeatureVersion>;
   disabled: string[];
-  constructor(v: SemVer) {
+  constructor(v: SemVer | null) {
     this.features = new Map<Feature, FeatureVersion>();
     this.disabled = [];
     this.update(v);
@@ -95,7 +109,7 @@ export class Features {
     return this.disabled.indexOf(f) !== -1;
   }
 
-  update(v: SemVer | string): void {
+  update(v: SemVer | string | null): void {
     if (typeof v === "string") {
       v = parseSemVer(v);
     }
@@ -131,7 +145,8 @@ export class Features {
   set(f: Feature, requires: string): void {
     this.features.set(f, {
       min: requires,
-      ok: compare(this.server, parseSemVer(requires)) >= 0,
+      ok: this.server === null ||
+        compare(this.server, parseSemVer(requires)) >= 0,
     });
   }
 
@@ -157,6 +172,10 @@ export class Features {
    * @param v
    */
   require(v: SemVer | string): boolean {
+    if (this.server === null) {
+      // unknown version: do not gate on it
+      return true;
+    }
     if (typeof v === "string") {
       v = parseSemVer(v);
     }
