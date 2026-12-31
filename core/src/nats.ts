@@ -18,7 +18,7 @@ import { ProtocolHandler, SubscriptionImpl } from "./protocol.ts";
 import { Empty } from "./encoders.ts";
 
 import type { Features, SemVer } from "./semver.ts";
-import { parseSemVer } from "./semver.ts";
+import { tryParseSemVer } from "./semver.ts";
 
 import { parseOptions } from "./options.ts";
 import { QueuedIteratorImpl } from "./queued_iterator.ts";
@@ -557,8 +557,9 @@ export class NatsConnectionImpl implements NatsConnection {
   }
 
   getServerVersion(): SemVer | undefined {
-    const info = this.info;
-    return info ? parseSemVer(info.version) : undefined;
+    // an unknown version (missing or unparsable in INFO) is undefined,
+    // not an error: callers such as KV bucket creation already handle it
+    return tryParseSemVer(this.info?.version) ?? undefined;
   }
 
   async rtt(): Promise<number> {

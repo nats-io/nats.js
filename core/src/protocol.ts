@@ -28,7 +28,7 @@ import { Heartbeat } from "./heartbeats.ts";
 import type { MsgArg, ParserEvent } from "./parser.ts";
 import { Kind, Parser } from "./parser.ts";
 import { MsgImpl } from "./msg.ts";
-import { Features, parseSemVer } from "./semver.ts";
+import { Features, tryParseSemVer } from "./semver.ts";
 import type {
   Auth,
   ConnectionOptions,
@@ -442,7 +442,12 @@ export function parseInfo(
   ignoreClusterUpdates: boolean,
 ): ServerInfo {
   const info = JSON.parse(decode(m)) as ServerInfo;
-  parseSemVer(info.version);
+  // a missing or invalid version is treated as unknown rather than
+  // failing the connection, like the other NATS clients. bad json and
+  // bad connect_urls still fail below
+  if (typeof info.version !== "string") {
+    info.version = "";
+  }
   if (ignoreClusterUpdates) {
     delete info.connect_urls;
   } else {
@@ -1107,7 +1112,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
       ? undefined
       : this.servers.update(info, this.transport.isEncrypted());
     if (firstInfo) {
-      this.features.update(parseSemVer(info.version));
+      this.features.update(tryParseSemVer(info.version));
       this.infoReceived = true;
       const ac = new AbortController();
       try {
