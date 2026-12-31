@@ -18,6 +18,7 @@ import {
   Feature,
   deferred,
   getTransportFactory,
+  NatsConnectionImpl,
   ProtocolHandler,
   QueuedIteratorImpl,
   Servers,
@@ -377,6 +378,13 @@ for (
         );
         assert(p.features.supports(Feature.JS_KV));
         assert(p.features.require("2.6.2"));
+        // getServerVersion must not throw on the unknown version:
+        // KV bucket creation calls it and expects undefined here
+        const nc = Object.create(
+          NatsConnectionImpl.prototype,
+        ) as NatsConnectionImpl;
+        nc.protocol = p;
+        assertEquals(nc.getServerVersion(), undefined);
         assertFalse(statuses.some((s) => s.type === "error"));
         // a later info without a version does not drop the connection
         t.feed(info({ ...goodInfo, version: undefined }));
