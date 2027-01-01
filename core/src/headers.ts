@@ -61,7 +61,15 @@ export function canonicalMIMEHeaderKey(k: string): string {
     buf[i] = c;
     upper = c == dash;
   }
-  return String.fromCharCode(...buf);
+  if (buf.length <= 4096) {
+    return String.fromCharCode(...buf);
+  }
+  // in chunks: spreading a long key in one call overflows the stack
+  let key = "";
+  for (let i = 0; i < buf.length; i += 4096) {
+    key += String.fromCharCode(...buf.slice(i, i + 4096));
+  }
+  return key;
 }
 
 export function headers(code = 0, description = ""): MsgHdrs {
@@ -190,20 +198,16 @@ export class MsgHdrsImpl implements MsgHdrs {
   }
 
   findKeys(k: string, match: Match = Match.Exact): string[] {
-    const keys = this.keys();
+    // exact matches use the map: scanning every key made decode() quadratic
     switch (match) {
       case Match.Exact:
-        return keys.filter((v) => {
-          return v === k;
-        });
+        return this.headers.has(k) ? [k] : [];
       case Match.CanonicalMIME:
         k = canonicalMIMEHeaderKey(k);
-        return keys.filter((v) => {
-          return v === k;
-        });
+        return this.headers.has(k) ? [k] : [];
       default: {
         const lci = k.toLowerCase();
-        return keys.filter((v) => {
+        return this.keys().filter((v) => {
           return lci === v.toLowerCase();
         });
       }
