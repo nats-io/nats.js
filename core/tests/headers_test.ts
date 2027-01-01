@@ -577,3 +577,30 @@ Deno.test("headers - empty", () => {
   const h = headers() as MsgHdrsImpl;
   assertEquals(h.toString(), "");
 });
+
+Deno.test("headers - exact lookups do not scan the keys", () => {
+  const h = headers() as MsgHdrsImpl;
+  // scanning on every append made decode() quadratic
+  h.keys = () => {
+    throw new Error("scanned the keys");
+  };
+
+  h.append("a", "1");
+  h.append("a", "2");
+  h.append("b-c", "3", Match.CanonicalMIME);
+
+  assert(h.has("a"));
+  assertFalse(h.has("A"));
+  assertEquals(h.values("a"), ["1", "2"]);
+  assertEquals(h.values("b-c", Match.CanonicalMIME), ["3"]);
+});
+
+Deno.test("headers - decode a long key", () => {
+  const key = "a".repeat(200_000);
+  const h = MsgHdrsImpl.decode(
+    new TextEncoder().encode(`NATS/1.0\r\n${key}: v\r\n\r\n`),
+  );
+
+  assertEquals(h.get(key), "v");
+  assertEquals(canonicalMIMEHeaderKey(key), `A${"a".repeat(199_999)}`);
+});
